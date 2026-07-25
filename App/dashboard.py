@@ -5,13 +5,31 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import StaticPool
 from datetime import datetime
 import io
 import os
+import re
 from dotenv import load_dotenv
 
 if os.getenv("RENDER") is None:
     load_dotenv()
+
+# set_page_config must be the first Streamlit command in the script, so it
+# has to run before init_connection() (below) which may call st.stop().
+st.set_page_config(
+    page_title=" Revenue Intelligence System",
+    page_icon="🏛️",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Data")
+
+# Set by init_connection() when Postgres is unreachable and it falls back to
+# the local CSVs in DATA_DIR. Read by run_query() to adapt query syntax.
+IS_FALLBACK = False
+FALLBACK_REASON = None
 
 
 # ============================================
@@ -38,9 +56,61 @@ def get_database_url():
     return f"postgresql+psycopg2://{DB_USER}:{DB_PASS}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
 
+def build_fallback_engine():
+    """Build an in-memory SQLite database from the CSVs in Data/ so the
+    dashboard still works when the Postgres database is unreachable/empty."""
+
+    def load(name):
+        return pd.read_csv(os.path.join(DATA_DIR, f"{name}.csv"))
+
+    lgas = load("lgas")
+    wards = load("wards")
+    streets = load("streets")
+    taxpayers = load("taxpayers")
+    properties = load("properties")
+    businesses = load("businesses")
+    assessments = load("assessments")
+    payments = load("payments")
+    tax_records = load("tax_records")
+    receipts = load("receipts")
+
+    # Data/ebs_master.csv ships with blank lga/ward/street/sector columns, so
+    # rebuild an equivalent table from assessments + payments + taxpayers
+    # instead of loading it directly.
+    ebs_master = assessments.merge(
+        payments[["assessment_id", "amount_paid", "payment_channel", "payment_date", "status"]]
+            .rename(columns={"status": "payment_status"}),
+        on="assessment_id", how="left"
+    ).merge(
+        taxpayers[["id", "full_name"]].rename(columns={"id": "taxpayer_id"}),
+        on="taxpayer_id", how="left"
+    )
+    ebs_master["amount_paid"] = ebs_master["amount_paid"].fillna(0)
+    ebs_master["status"] = ebs_master["payment_status"].fillna("Unpaid")
+    ebs_master = ebs_master.drop(columns=["payment_status", "due_date"])
+    ebs_master.insert(0, "id", range(1, len(ebs_master) + 1))
+    ebs_master["created_at"] = pd.Timestamp.now()
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    tables = {
+        "lgas": lgas, "wards": wards, "streets": streets, "taxpayers": taxpayers,
+        "properties": properties, "businesses": businesses, "assessments": assessments,
+        "payments": payments, "tax_records": tax_records, "receipts": receipts,
+        "ebs_master": ebs_master,
+    }
+    for name, df in tables.items():
+        df.to_sql(name, engine, index=False, if_exists="replace")
+
+    return engine
+
+
 @st.cache_resource
 def init_connection():
-    """Initialize database connection"""
+    """Initialize database connection, falling back to local CSVs (Data/) if
+    Postgres is unreachable."""
+    global IS_FALLBACK, FALLBACK_REASON
     try:
         database_url = get_database_url()
         engine = create_engine(database_url, pool_pre_ping=True)
@@ -50,11 +120,19 @@ def init_connection():
             result = conn.execute(text("SELECT 1"))
             result.fetchone()
 
+        IS_FALLBACK = False
         return engine
 
     except Exception as e:
-        st.error(f" Connection failed: {str(e)}")
-        st.stop()
+        FALLBACK_REASON = str(e)
+        try:
+            engine = build_fallback_engine()
+            IS_FALLBACK = True
+            return engine
+        except Exception as fallback_error:
+            st.error(f" Connection failed: {FALLBACK_REASON}")
+            st.error(f" Local CSV fallback also failed: {fallback_error}")
+            st.stop()
 
 
 engine = init_connection()
@@ -64,6 +142,9 @@ engine = init_connection()
 def run_query(query, params=None):
     """Execute query safely with optional parameters"""
     try:
+        if IS_FALLBACK:
+            query = re.sub(r"EXTRACT\(YEAR FROM (\w+)\)", r"CAST(strftime('%Y', \1) AS INTEGER)", query)
+            query = query.replace("%s", "?")
         if params:
             return pd.read_sql(query, engine, params=params)
         else:
@@ -122,14 +203,12 @@ def load_css():
 # PAGE CONFIGURATION
 # ============================================
 
-st.set_page_config(
-    page_title=" Revenue Intelligence System",
-    page_icon="🏛️",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
 load_css()
+
+if IS_FALLBACK:
+    st.sidebar.warning(
+        f" Using local CSV data from Data/ (Postgres unavailable: {FALLBACK_REASON})"
+    )
 
 # Initialize session state
 if 'dark_mode' not in st.session_state:
